@@ -143,6 +143,7 @@ pub(crate) struct RunOptions<'a> {
 }
 
 struct SharedPool {
+    worker_panicked: bool,
     state: RunState,
     next_leg_number: u32,
     legs_launched: u32,
@@ -227,6 +228,7 @@ pub(crate) fn run_research_loop(
         .saturating_add(1);
     let pool = Arc::new((
         Mutex::new(SharedPool {
+            worker_panicked: false,
             state: state.clone(),
             next_leg_number: initial_next_leg,
             legs_launched: 0,
@@ -248,14 +250,14 @@ pub(crate) fn run_research_loop(
     });
     let log_lock = Arc::new(Mutex::new(()));
 
-    let mut worker_errors: Vec<Error> = Vec::new();
-    thread::scope(|scope| {
+    let workers = thread::scope(|scope| {
         let mut handles = Vec::with_capacity(worker_count);
         for slot_idx in 0..worker_count {
             let pool_ref = Arc::clone(&pool);
             let budget_ref = live_budget.clone();
             let log_ref = Arc::clone(&log_lock);
             handles.push(scope.spawn(move || {
+                let _guard = StopOnWorkerPanic(&pool_ref);
                 run_worker_slot(
                     slot_idx,
                     opts,
@@ -266,11 +268,7 @@ pub(crate) fn run_research_loop(
                 )
             }));
         }
-        for handle in handles {
-            if let Ok(Err(err)) = handle.join() {
-                worker_errors.push(err);
-            }
-        }
+        join_workers(handles)
     });
 
     {
@@ -282,9 +280,7 @@ pub(crate) fn run_research_loop(
     }
     write_json_atomic(&opts.state_dir.join("state.json"), state)?;
 
-    if let Some(first_err) = worker_errors.into_iter().next() {
-        return Err(first_err);
-    }
+    workers?;
 
     writeln!(
         err_out,
@@ -297,6 +293,37 @@ pub(crate) fn run_research_loop(
         state.completed_legs.len()
     )
     .map_err(|err| Error::io("write final summary", Path::new("stderr"), err))
+}
+
+// The parent may be joining a slot that is waiting on the panicked worker's
+// reservation or verification. Wake those slots from the unwinding thread.
+struct StopOnWorkerPanic<'a>(&'a (Mutex<SharedPool>, Condvar));
+
+impl Drop for StopOnWorkerPanic<'_> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            let (lock, cvar) = self.0;
+            lock.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .worker_panicked = true;
+            cvar.notify_all();
+        }
+    }
+}
+
+fn join_workers(handles: Vec<thread::ScopedJoinHandle<'_, Result<()>>>) -> Result<()> {
+    let mut result = Ok(());
+    // Join every slot even after an error so no panic escapes the scope.
+    for (idx, handle) in handles.into_iter().enumerate() {
+        let slot_result = handle.join().unwrap_or_else(|_| {
+            Err(Error::AgentFailed {
+                phase: "worker",
+                detail: format!("slot {} panicked", idx + 1),
+            })
+        });
+        result = result.and(slot_result);
+    }
+    result
 }
 
 fn ensure_islands_initialized(
@@ -483,6 +510,9 @@ fn acquire_next_leg(
     let worker_count_u64 = u64::from(opts.workers.max(1));
 
     loop {
+        if guard.worker_panicked {
+            return Ok(None);
+        }
         if let Some(max_legs) = opts.max_legs
             && guard.legs_launched >= max_legs
         {
@@ -1704,4 +1734,20 @@ pub(crate) fn unit_pad(unit: &str) -> String {
 
 pub(crate) const fn default_base_threshold() -> u8 {
     DEFAULT_BASE_PLATEAU_THRESHOLD
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_panic_fails_the_run() {
+        let result = thread::scope(|scope| {
+            let ok = scope.spawn(|| Ok(()));
+            let failed = scope.spawn(|| panic!("injected worker failure"));
+            join_workers(vec![ok, failed])
+        });
+        let err = result.expect_err("a panicked worker must fail the run");
+        assert!(err.to_string().contains("slot 2 panicked"), "{err}");
+    }
 }
