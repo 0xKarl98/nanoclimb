@@ -845,6 +845,13 @@ fn dedup_consecutive_scores(scores: &[f64]) -> Vec<f64> {
     out
 }
 
+struct FailedAttempt {
+    error: Error,
+    spent: NanoUsd,
+}
+
+type AttemptResult<T> = std::result::Result<T, FailedAttempt>;
+
 struct ExecutedLeg {
     hint_tier: Option<HintTier>,
     target_hint: Option<f64>,
@@ -862,7 +869,7 @@ fn execute_assigned_leg(
     assignment: &LegAssignment,
     live_budget: Option<&Arc<LivePoolBudget>>,
     log_lock: &Arc<Mutex<()>>,
-) -> Result<ExecutedLeg> {
+) -> AttemptResult<ExecutedLeg> {
     let chosen_model = choose_leg_model(opts.models, assignment.leg_number.saturating_sub(1));
     let scratch_parent = opts.state_dir.join("scratch");
     let seed_hash = hash_keep_files(&assignment.seed_dir, &plan.keep).ok();
@@ -941,7 +948,11 @@ fn execute_assigned_leg(
         (hint_tier, target_hint),
         worker_cap,
         pool_logger,
-    )?;
+    )
+    .map_err(|error| FailedAttempt {
+        error,
+        spent: hint_cost,
+    })?;
 
     log_leg_start(opts, plan, assignment, &staged, log_lock);
 
@@ -1050,7 +1061,7 @@ fn complete_assigned_leg(
     live_budget: Option<&LivePoolBudget>,
     log_lock: &Arc<Mutex<()>>,
     assignment: &LegAssignment,
-    leg_res: Result<ExecutedLeg>,
+    leg_res: AttemptResult<ExecutedLeg>,
 ) -> Result<()> {
     let (lock, cvar) = &**pool;
     let notify_guard = NotifyOnDrop(cvar);
@@ -1066,32 +1077,33 @@ fn complete_assigned_leg(
     guard.inflight_workers = guard.inflight_workers.saturating_sub(1);
 
     let host_cp_dir = leg_checkpoint_root(opts.state_dir, assignment.leg_number);
+    // Retrying returns the leg slot, but the reported costs have already been incurred.
+    let slot_idx = assignment.island_idx;
+    let island_id = guard.state.islands[slot_idx].island;
+    let spent = match &leg_res {
+        Ok(done) => done.total_leg_spent,
+        Err(failed) => failed.spent,
+    };
+    guard.state.total_spent_usd = guard.state.total_spent_usd.saturating_add(spent);
+    guard.state.islands[slot_idx].spent_usd = guard.state.islands[slot_idx]
+        .spent_usd
+        .saturating_add(spent);
+    if let Some(lb) = live_budget {
+        lb.commit_slot(slot_idx, guard.state.total_spent_usd);
+    }
+
     let executed = match leg_res {
         Ok(done) => done,
-        Err(err) => {
-            if let Some(lb) = live_budget {
-                lb.clear_slot(assignment.island_idx);
-            }
+        Err(failed) => {
             guard.legs_launched = guard.legs_launched.saturating_sub(1);
+            let saved = write_json_atomic(&opts.state_dir.join("state.json"), &guard.state);
             drop(guard);
             drop(remove_tree_force(&host_cp_dir));
-            return Err(err);
+            saved?;
+            return Err(failed.error);
         }
     };
 
-    guard.state.total_spent_usd = guard
-        .state
-        .total_spent_usd
-        .saturating_add(executed.total_leg_spent);
-    if let Some(lb) = live_budget {
-        lb.commit_slot(assignment.island_idx, guard.state.total_spent_usd);
-    }
-
-    let slot_idx = assignment.island_idx;
-    let island_id = guard.state.islands[slot_idx].island;
-    guard.state.islands[slot_idx].spent_usd = guard.state.islands[slot_idx]
-        .spent_usd
-        .saturating_add(executed.total_leg_spent);
     guard.state.islands[slot_idx].legs_completed = guard.state.islands[slot_idx]
         .legs_completed
         .saturating_add(1);
@@ -1339,7 +1351,7 @@ fn execute_single_leg_turn(
     hint_cost: NanoUsd,
     live_budget: Option<&LivePoolBudget>,
     log_lock: &Arc<Mutex<()>>,
-) -> Result<(NanoUsd, String, Vec<RefereeCheckRecord>, u32)> {
+) -> AttemptResult<(NanoUsd, String, Vec<RefereeCheckRecord>, u32)> {
     let log_path = opts
         .state_dir
         .join("logs")
@@ -1429,24 +1441,33 @@ fn execute_single_leg_turn(
             event_log_path: Some(&log_path),
             referee_hook: hook_opt,
         };
-        let outcome = run_agent_turn(&mut req)?;
+        let outcome = run_agent_turn(&mut req).map_err(|error| FailedAttempt {
+            error,
+            spent: hint_cost
+                .saturating_add(cumulative_worker_spent)
+                .saturating_add(ref_state.referee_spent),
+        })?;
+        cumulative_worker_spent = cumulative_worker_spent.saturating_add(outcome.telemetry.cost());
+        let mut total_spent = cumulative_worker_spent.saturating_add(ref_state.referee_spent);
         if !is_resumed_turn
             && outcome.stop_reason == StopReason::Completed
             && outcome.exit_code.is_some_and(|code| code != 0)
             && outcome.telemetry.model_calls() == 0
             && outcome.telemetry.tool_calls() == 0
         {
-            return Err(Error::AgentFailed {
-                phase: "worker",
-                detail: format!(
-                    "nanocode exec exited with {:?}: {}",
-                    outcome.exit_code, outcome.stderr_tail
-                ),
+            return Err(FailedAttempt {
+                error: Error::AgentFailed {
+                    phase: "worker",
+                    detail: format!(
+                        "nanocode exec exited with {:?}: {}",
+                        outcome.exit_code, outcome.stderr_tail
+                    ),
+                },
+                spent: hint_cost.saturating_add(total_spent),
             });
         }
 
         turns_executed = turns_executed.saturating_add(1);
-        cumulative_worker_spent = cumulative_worker_spent.saturating_add(outcome.telemetry.cost());
         if session_id.is_none()
             && let Some(sid) = outcome.telemetry.session_id().filter(|s| !s.is_empty())
         {
@@ -1465,7 +1486,6 @@ fn execute_single_leg_turn(
         }
         cumulative_telemetry_elapsed = base_offset + outcome.telemetry.elapsed_secs();
 
-        let mut total_spent = cumulative_worker_spent.saturating_add(ref_state.referee_spent);
         if let Some(lb) = live_budget {
             lb.set_slot_inflight(ctx.slot_idx, hint_cost.saturating_add(total_spent).nano());
         }

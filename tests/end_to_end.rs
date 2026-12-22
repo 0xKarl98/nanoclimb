@@ -289,6 +289,65 @@ fn live_cost_context_tokens_and_content_blocks_extraction() {
     assert!(staircase_prompt.contains("eval#22@39.0m:"));
 }
 
+#[cfg(unix)]
+#[test]
+fn failed_attempt_charges_reported_costs_without_completing_a_leg() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let root = make_temp_dir("failed-attempt-cost");
+    let mock = root.join("mock.sh");
+    fs::write(
+        &mock,
+        r#"#!/bin/sh
+cat >/dev/null
+if [ -z "${NC_WORKER_SLOT:-}" ]; then
+    echo '{"type":"run.completed","payload":{"cost_usd":0.25}}'
+    exit 0
+fi
+if [ "$REPORT_FAILURE_COST" = yes ]; then
+    echo '{"type":"run.failed","payload":{"cost_usd":0.10}}'
+fi
+exit 75
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&mock, fs::Permissions::from_mode(0o755)).unwrap();
+
+    for (mode, report_cost, expected) in [("greedy", "no", "0.25"), ("isolated", "yes", "0.35")] {
+        let repo = stage_sample_repo(&root.join(mode));
+        let output = Command::new(env!("CARGO_BIN_EXE_nanoclimb"))
+            .env("REPORT_FAILURE_COST", report_cost)
+            .arg("--cd")
+            .arg(&repo)
+            .arg("--nc")
+            .arg(&mock)
+            .args([
+                "--keep",
+                "solver.py",
+                "--eval",
+                "PYTHONPATH=. python3 tests/verify.py",
+                "--min",
+                "--swarm-mode",
+                mode,
+                "--legs",
+                "1",
+                "--hint-first-leg",
+                "--no-referee",
+                "--yes",
+                "Minimize cycles",
+            ])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let status = read_status_json(&repo);
+        assert_eq!(status["total_spent_usd"], expected, "{mode}");
+        assert_eq!(status["islands"][0]["spent_usd"], expected);
+        assert_eq!(status["islands"][0]["legs_completed"], 0);
+        assert!(status["completed_legs"].as_array().unwrap().is_empty());
+    }
+    drop(remove_tree_force(&root));
+}
+
 #[test]
 fn isolated_home_strips_oauth_refresh_token_and_creates_readonly_copy() {
     let root = make_temp_dir("oauth-strip");

@@ -141,10 +141,6 @@ impl LivePoolBudget {
             .saturating_add(inflight)
     }
 
-    pub(crate) fn clear_slot(&self, slot_idx: usize) {
-        self.set_slot_inflight(slot_idx, 0);
-    }
-
     pub(crate) fn commit_slot(&self, slot_idx: usize, new_total_committed: NanoUsd) {
         self.set_slot_inflight(slot_idx, 0);
         self.committed_nano
