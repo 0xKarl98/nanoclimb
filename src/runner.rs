@@ -151,6 +151,7 @@ struct SharedPool {
     active_legs: Vec<(u32, usize)>,
     checked_inflight_claims: HashSet<(u32, u64)>,
     verifying_inflight: u32,
+    isolated_reserved: NanoUsd,
 }
 
 struct LegAssignment {
@@ -235,6 +236,7 @@ pub(crate) fn run_research_loop(
             active_legs: Vec::new(),
             checked_inflight_claims: HashSet::new(),
             verifying_inflight: 0,
+            isolated_reserved: NanoUsd::ZERO,
         }),
         Condvar::new(),
     ));
@@ -499,11 +501,16 @@ fn acquire_next_leg(
             (SwarmMode::Isolated, Some(total_cap)) => {
                 let slot_cap = NanoUsd::from_nano(total_cap.nano() / worker_count_u64);
                 let slot_spent = guard.state.islands[slot_idx].spent_usd;
-                let left = slot_cap.saturating_sub(slot_spent);
-                if left.nano() < min_leg_nano {
+                let slot_left = slot_cap.saturating_sub(slot_spent);
+                // Setup and retired slots still count against the pool after a resize.
+                let pool_left = total_cap.saturating_sub(guard.state.total_spent_usd);
+                let unreserved = pool_left.saturating_sub(guard.isolated_reserved);
+                if slot_left.min(pool_left).nano() < min_leg_nano {
                     BudgetGrant::Exhausted
+                } else if unreserved.nano() < min_leg_nano {
+                    BudgetGrant::WaitForInflight
                 } else {
-                    BudgetGrant::Grant(per_leg_cap.min(left))
+                    BudgetGrant::Grant(per_leg_cap.min(slot_left).min(unreserved))
                 }
             }
             (SwarmMode::Greedy, Some(total_cap)) => {
@@ -608,6 +615,9 @@ fn acquire_next_leg(
         guard.legs_launched = guard.legs_launched.saturating_add(1);
         guard.inflight_workers = guard.inflight_workers.saturating_add(1);
         guard.active_legs.push((leg_number, slot_idx));
+        if opts.swarm_mode == SwarmMode::Isolated {
+            guard.isolated_reserved = guard.isolated_reserved.saturating_add(reserved_cap);
+        }
 
         let assignment = build_slot_assignment(slot_idx, leg_number, reserved_cap, opts, &guard);
         return Ok(Some(assignment));
@@ -1057,6 +1067,11 @@ fn complete_assigned_leg(
     let mut guard = lock
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if opts.swarm_mode == SwarmMode::Isolated {
+        guard.isolated_reserved = guard
+            .isolated_reserved
+            .saturating_sub(assignment.reserved_cap);
+    }
     guard
         .active_legs
         .retain(|&(lnum, _)| lnum != assignment.leg_number);

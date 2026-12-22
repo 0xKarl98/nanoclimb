@@ -543,6 +543,52 @@ time.sleep(20.0)
 }
 
 #[test]
+fn isolated_resume_counts_spend_from_retired_slots() {
+    let root = make_temp_dir("isolated-resize");
+    let repo = stage_sample_repo(&root);
+    let mock_nc = root.join("mock_nanocode.py");
+    write_mock_nanocode(&mock_nc);
+    // Each isolated worker reports $4 for this fixture.
+    fs::write(
+        repo.join("solver.py"),
+        "def answer(): return 42\ndef cycles(): return 300  # STALL_IGNORE_PEER\n",
+    )
+    .unwrap();
+
+    let run = |workers: &str, legs: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_nanoclimb"))
+            .arg("--cd")
+            .arg(&repo)
+            .arg("--nc")
+            .arg(&mock_nc)
+            .args(["--keep", "solver.py", "--min"])
+            .args(["--eval", "PYTHONPATH=. python3 tests/verify.py"])
+            .args(["--swarm-mode", "isolated"])
+            .args(["--workers", workers, "--legs", legs])
+            .args(["--leg-usd", "4", "--budget-usd", "8"])
+            .args(["--no-referee", "--yes", "Minimize cycles"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        read_status_json(&repo)
+    };
+
+    let initial = run("2", "2");
+    assert_eq!(initial["total_spent_usd"], "8");
+    assert_eq!(initial["islands"][0]["spent_usd"], "4");
+    assert_eq!(initial["islands"][1]["spent_usd"], "4");
+
+    let resumed = run("1", "1");
+    assert_eq!(resumed["total_spent_usd"], "8");
+    assert_eq!(resumed["completed_legs"], initial["completed_legs"]);
+    drop(remove_tree_force(&root));
+}
+
+#[test]
 fn greedy_vs_isolated_modes_multi_tier_portfolio_and_live_budget_reload() {
     let root = make_temp_dir("e2e-swarm-modes");
     let mock_nc = root.join("mock_nanocode.py");
