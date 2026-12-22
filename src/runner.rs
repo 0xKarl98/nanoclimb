@@ -29,7 +29,7 @@ use crate::{
     setup::load_plan,
     workspace::{
         IsolatedAgentHome, copy_clean_tree, hash_keep_files, overlay_keep_files, remove_tree_force,
-        stage_isolated_agent_home, write_json_atomic,
+        same_keep_files, stage_isolated_agent_home, write_json_atomic,
     },
 };
 
@@ -865,7 +865,6 @@ fn execute_assigned_leg(
 ) -> Result<ExecutedLeg> {
     let chosen_model = choose_leg_model(opts.models, assignment.leg_number.saturating_sub(1));
     let scratch_parent = opts.state_dir.join("scratch");
-    let seed_hash = hash_keep_files(&assignment.seed_dir, &plan.keep).ok();
 
     let (hint_tier, target_hint, hint_cost) =
         match plan.select_target(assignment.target_leg_index, assignment.starting_score) {
@@ -960,7 +959,6 @@ fn execute_assigned_leg(
         plan,
         &staged.eval_checkpoint_dir,
         &staged.leg_root,
-        seed_hash,
         assignment.leg_number,
     );
     drop(remove_tree_force(&staged.leg_root));
@@ -1289,6 +1287,8 @@ fn stage_clean_leg<'a>(
     let home_root = leg_root.join("agent_home");
     copy_clean_tree(&base_dir, &work_dir, None)?;
     overlay_keep_files(&assignment.seed_dir, &work_dir, &plan.keep)?;
+    // A sibling may replace best/ during this leg. Preserve exactly what the worker received.
+    overlay_keep_files(&work_dir, &host_leg_dir.join("seed"), &plan.keep)?;
     let isolated_home = stage_isolated_agent_home(&home_root)?;
 
     let spec = WorkerEvalSpec {
@@ -1586,7 +1586,6 @@ fn harvest_leg_candidates(
     plan: &Plan,
     eval_checkpoint_dir: &Path,
     leg_root: &Path,
-    seed_hash: Option<u64>,
     leg_number: u32,
 ) -> Option<(f64, PathBuf, u64)> {
     let base_dir = state_dir.join("base");
@@ -1599,15 +1598,13 @@ fn harvest_leg_candidates(
         sources.push(checkpoint_dir);
     }
     let work_dir = leg_root.join("work");
-    if work_dir.is_dir() {
-        let work_hash = hash_keep_files(&work_dir, &plan.keep).ok();
-        let same_as_seed = seed_hash.is_some() && work_hash == seed_hash;
-        let same_as_checkpoint = sources
+    if work_dir.is_dir()
+        && !same_keep_files(&work_dir, &eval_checkpoint_dir.join("seed"), &plan.keep)
+        && !sources
             .first()
-            .is_some_and(|first| hash_keep_files(first, &plan.keep).ok() == work_hash);
-        if !same_as_seed && !same_as_checkpoint {
-            sources.push(work_dir);
-        }
+            .is_some_and(|dir| same_keep_files(&work_dir, dir, &plan.keep))
+    {
+        sources.push(work_dir);
     }
     let mut best: Option<(f64, PathBuf, u64)> = None;
     for (idx, candidate_dir) in sources.iter().enumerate() {

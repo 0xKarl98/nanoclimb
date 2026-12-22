@@ -488,6 +488,42 @@ pub(crate) fn overlay_keep_files(
     Ok(())
 }
 
+/// Only skip verification for identical submissions. Unreadable inputs cannot prove equality.
+pub(crate) fn same_keep_files(a: &Path, b: &Path, keep: &[String]) -> bool {
+    keep.iter().all(|raw| {
+        validate_keep_path(raw)
+            .is_ok_and(|rel| same_file_contents(&a.join(&rel), &b.join(&rel)).unwrap_or(false))
+    })
+}
+
+fn same_file_contents(a: &Path, b: &Path) -> std::io::Result<bool> {
+    use std::io::Read as _;
+
+    let left = fs::metadata(a)?;
+    let right = fs::metadata(b)?;
+    if !left.is_file()
+        || !right.is_file()
+        || left.len() != right.len()
+        || left.permissions() != right.permissions()
+    {
+        return Ok(false);
+    }
+    let mut left = fs::File::open(a)?;
+    let mut right = fs::File::open(b)?;
+    let mut buf = [0; 8192];
+    let mut other = [0; 8192];
+    loop {
+        let count = left.read(&mut buf)?;
+        if count == 0 {
+            return Ok(right.read(&mut other)? == 0);
+        }
+        right.read_exact(&mut other[..count])?;
+        if buf[..count] != other[..count] {
+            return Ok(false);
+        }
+    }
+}
+
 /// Computes a structural FNV-1a fingerprint of `keep` files after collapsing whitespace so
 /// trivial formatting edits do not masquerade as distinct architectural lineages.
 pub(crate) fn hash_keep_files(root: &Path, keep: &[String]) -> Result<u64> {

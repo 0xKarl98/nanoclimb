@@ -113,6 +113,65 @@ fn path_validation_and_score_parsing() {
 }
 
 #[test]
+fn harvest_preserves_semantic_whitespace_changes() {
+    let root = make_temp_dir("harvest-whitespace");
+    let repo = stage_sample_repo(&root);
+    fs::write(repo.join("solver.py"), "print(len('a  b'))\n").unwrap();
+    let mock = root.join("edit.py");
+    fs::write(
+        &mock,
+        r#"#!/usr/bin/env python3
+import os, pathlib, subprocess, sys
+os.chdir(sys.argv[sys.argv.index("-C") + 1])
+sys.stdin.read()
+# Move a space outside the literal. Both file size and normalized hash stay the same.
+subprocess.run(["nanoclimb-eval"], check=True)
+pathlib.Path("solver.py").write_text("print(len('a b')) \n")
+print('{"type":"run.completed","payload":{"status":"completed"}}')
+"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&mock, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let output = Command::new(env!("CARGO_BIN_EXE_nanoclimb"))
+        .arg("--cd")
+        .arg(&repo)
+        .arg("--nc")
+        .arg(&mock)
+        .args([
+            "--keep",
+            "solver.py",
+            "--eval",
+            "python3 solver.py",
+            "--min",
+            "--no-referee",
+            "--legs",
+            "1",
+            "--yes",
+            "Minimize string length",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let status = read_status_json(&repo);
+    assert_eq!(status["baseline_score"].as_f64(), Some(4.0));
+    assert_eq!(status["incumbent_score"].as_f64(), Some(3.0));
+    assert_eq!(
+        fs::read_to_string(repo.join(".nanoclimb/best/solver.py")).unwrap(),
+        "print(len('a b')) \n"
+    );
+    drop(remove_tree_force(&root));
+}
+
+#[test]
 fn live_cost_context_tokens_and_content_blocks_extraction() {
     let mut telemetry = TurnTelemetry::new();
     telemetry.observe_json_line(
