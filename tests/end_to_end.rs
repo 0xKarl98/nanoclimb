@@ -548,41 +548,32 @@ fn isolated_resume_counts_spend_from_retired_slots() {
     let repo = stage_sample_repo(&root);
     let mock_nc = root.join("mock_nanocode.py");
     write_mock_nanocode(&mock_nc);
-    // Each isolated worker reports $4 for this fixture.
-    fs::write(
-        repo.join("solver.py"),
-        "def answer(): return 42\ndef cycles(): return 300  # STALL_IGNORE_PEER\n",
-    )
-    .unwrap();
+    // The mock charges $4 per stalled worker.
+    let solver = "def answer(): return 42\ndef cycles(): return 300  # STALL_IGNORE_PEER\n";
+    fs::write(repo.join("solver.py"), solver).unwrap();
 
-    let run = |workers: &str, legs: &str| {
+    let run = |workers: &str| {
         let out = Command::new(env!("CARGO_BIN_EXE_nanoclimb"))
-            .arg("--cd")
-            .arg(&repo)
+            .current_dir(&repo)
             .arg("--nc")
             .arg(&mock_nc)
             .args(["--keep", "solver.py", "--min"])
             .args(["--eval", "PYTHONPATH=. python3 tests/verify.py"])
-            .args(["--swarm-mode", "isolated"])
-            .args(["--workers", workers, "--legs", legs])
+            .args(["--swarm-mode", "isolated", "--no-referee", "--yes"])
+            .args(["--workers", workers, "--legs", workers])
             .args(["--leg-usd", "4", "--budget-usd", "8"])
-            .args(["--no-referee", "--yes", "Minimize cycles"])
             .output()
             .unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        assert!(out.status.success(), "{out:?}");
         read_status_json(&repo)
     };
 
-    let initial = run("2", "2");
+    let initial = run("2");
     assert_eq!(initial["total_spent_usd"], "8");
     assert_eq!(initial["islands"][0]["spent_usd"], "4");
     assert_eq!(initial["islands"][1]["spent_usd"], "4");
 
-    let resumed = run("1", "1");
+    let resumed = run("1");
     assert_eq!(resumed["total_spent_usd"], "8");
     assert_eq!(resumed["completed_legs"], initial["completed_legs"]);
     drop(remove_tree_force(&root));
