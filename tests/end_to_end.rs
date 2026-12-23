@@ -304,8 +304,15 @@ if [ -z "${NC_WORKER_SLOT:-}" ]; then
     echo '{"type":"run.completed","payload":{"cost_usd":0.25}}'
     exit 0
 fi
-if [ "$REPORT_FAILURE_COST" = yes ]; then
-    echo '{"type":"run.failed","payload":{"cost_usd":0.10}}'
+[ "$SCENARIO" = hint-only ] && exit 75
+if [ -f "$RETRY_MARKER" ]; then
+    echo '{"type":"run.completed","payload":{"cost_usd":0.20}}'
+    exit 0
+fi
+echo '{"type":"run.failed","payload":{"cost_usd":0.10}}'
+if [ "$SCENARIO" = retry ]; then
+    : > "$RETRY_MARKER"
+    exit 1
 fi
 exit 75
 "#,
@@ -313,10 +320,17 @@ exit 75
     .unwrap();
     fs::set_permissions(&mock, fs::Permissions::from_mode(0o755)).unwrap();
 
-    for (mode, report_cost, expected) in [("greedy", "no", "0.25"), ("isolated", "yes", "0.35")] {
-        let repo = stage_sample_repo(&root.join(mode));
+    for (mode, scenario, expected) in [
+        ("greedy", "hint-only", "0.25"),
+        ("isolated", "failed-turn", "0.35"),
+        ("greedy", "retry", "0.8"),
+        ("isolated", "retry", "0.8"),
+    ] {
+        let case = root.join(mode).join(scenario);
+        let repo = stage_sample_repo(&case);
         let output = Command::new(env!("CARGO_BIN_EXE_nanoclimb"))
-            .env("REPORT_FAILURE_COST", report_cost)
+            .env("SCENARIO", scenario)
+            .env("RETRY_MARKER", case.join("failed"))
             .arg("--cd")
             .arg(&repo)
             .arg("--nc")
@@ -338,12 +352,20 @@ exit 75
             ])
             .output()
             .unwrap();
-        assert!(!output.status.success());
+        let retry = scenario == "retry";
+        assert_eq!(output.status.success(), retry, "{mode} {scenario}");
         let status = read_status_json(&repo);
-        assert_eq!(status["total_spent_usd"], expected, "{mode}");
+        assert_eq!(status["total_spent_usd"], expected, "{mode} {scenario}");
         assert_eq!(status["islands"][0]["spent_usd"], expected);
-        assert_eq!(status["islands"][0]["legs_completed"], 0);
-        assert!(status["completed_legs"].as_array().unwrap().is_empty());
+        let legs = status["completed_legs"].as_array().unwrap();
+        assert_eq!(legs.len(), usize::from(retry));
+        assert_eq!(status["islands"][0]["legs_completed"], legs.len());
+        if retry {
+            // Only the successful attempt belongs in the single history record.
+            assert_eq!(legs[0]["spent_usd"], "0.45");
+            let history = fs::read(repo.join(".nanoclimb/history.jsonl")).unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&history).unwrap(), legs[0]);
+        }
     }
     drop(remove_tree_force(&root));
 }

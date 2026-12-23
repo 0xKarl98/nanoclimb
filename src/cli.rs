@@ -423,7 +423,7 @@ fn cmd_init(
     let (workspace, state_dir) = resolve_paths(parsed)?;
     let (plan, setup_cost) = execute_setup(parsed, &workspace, &state_dir, goal_words, err_out)?;
     let state = RunState::initial(plan.baseline_score, setup_cost);
-    write_json_atomic(&state_dir.join("state.json"), &state)?;
+    state.save(&state_dir)?;
     print_plan_summary(&plan, &state_dir, setup_cost, err_out)?;
     let rendered =
         serde_json::to_string_pretty(&plan).map_err(|err| Error::json("format plan", err))?;
@@ -457,8 +457,8 @@ fn cmd_run(parsed: &ParsedArgs, err_out: &mut dyn Write) -> Result<()> {
         plan.validate()?;
         write_json_atomic(&state_dir.join("plan.json"), &plan)?;
     }
-    let mut state = load_or_init_state(&state_dir, plan.baseline_score, NanoUsd::ZERO)?;
-    execute_legs(parsed, &workspace, &state_dir, &plan, &mut state, err_out)
+    let state = load_or_init_state(&state_dir, plan.baseline_score, NanoUsd::ZERO)?;
+    execute_legs(parsed, &workspace, &state_dir, &plan, state, err_out)
 }
 
 fn cmd_auto(
@@ -470,11 +470,11 @@ fn cmd_auto(
     parsed.allow(common_allowed_flags(), init_and_auto_allowed_bools())?;
     let (workspace, state_dir) = resolve_paths(parsed)?;
     let plan_exists = state_dir.join("plan.json").is_file();
-    let (mut plan, mut state) = if !plan_exists || parsed.flag("reinit") {
+    let (mut plan, state) = if !plan_exists || parsed.flag("reinit") {
         let (plan, setup_cost) =
             execute_setup(parsed, &workspace, &state_dir, goal_words, err_out)?;
         let state = RunState::initial(plan.baseline_score, setup_cost);
-        write_json_atomic(&state_dir.join("state.json"), &state)?;
+        state.save(&state_dir)?;
         print_plan_summary(&plan, &state_dir, setup_cost, err_out)?;
         maybe_confirm_interactive(parsed.flag("yes"), err_out)?;
         (plan, state)
@@ -499,7 +499,7 @@ fn cmd_auto(
         plan.validate()?;
         write_json_atomic(&state_dir.join("plan.json"), &plan)?;
     }
-    execute_legs(parsed, &workspace, &state_dir, &plan, &mut state, err_out)
+    execute_legs(parsed, &workspace, &state_dir, &plan, state, err_out)
 }
 
 fn execute_setup(
@@ -565,7 +565,7 @@ fn execute_legs(
     workspace: &Path,
     state_dir: &Path,
     plan: &Plan,
-    state: &mut RunState,
+    state: RunState,
     err_out: &mut dyn Write,
 ) -> Result<()> {
     let nc_override = parsed.one("nc")?.map(PathBuf::from);
