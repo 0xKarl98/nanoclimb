@@ -770,7 +770,7 @@ pub(crate) fn run_worker_eval_via_ipc(
     }
 
     let wait_started = Instant::now();
-    let max_wait = Duration::from_secs(3_600);
+    let max_wait = Duration::from_hours(1);
     let resp_res = loop {
         if resp_path.is_file() {
             let bytes = fs::read(&resp_path)

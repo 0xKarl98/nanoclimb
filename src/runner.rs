@@ -229,7 +229,7 @@ pub(crate) fn run_research_loop(
         .max(max_scratch)
         .saturating_add(1);
     let initial_spent = state.total_spent_usd;
-    let pool = (
+    let pool = Arc::new((
         Mutex::new(SharedPool {
             state,
             next_leg_number: initial_next_leg,
@@ -241,7 +241,7 @@ pub(crate) fn run_research_loop(
             verifying_inflight: 0,
         }),
         Condvar::new(),
-    );
+    ));
     let live_budget = (opts.swarm_mode == SwarmMode::Greedy).then(|| {
         Arc::new(LivePoolBudget::new(
             opts.state_dir.to_path_buf(),
@@ -251,24 +251,37 @@ pub(crate) fn run_research_loop(
         ))
     });
     let log_lock = Arc::new(Mutex::new(()));
-    let mut first_error = None;
-    thread::scope(|scope| {
+
+    let first_error = thread::scope(move |scope| {
+        let mut first_error = None;
         let mut handles = Vec::with_capacity(worker_count);
-        let run = |slot| run_worker_slot(slot, opts, plan, &pool, live_budget.as_ref(), &log_lock);
         for slot_idx in 0..worker_count {
-            handles.push(scope.spawn(move || run(slot_idx)));
+            let pool_ref = Arc::clone(&pool);
+            let budget_ref = live_budget.clone();
+            let log_ref = Arc::clone(&log_lock);
+            handles.push(scope.spawn(move || {
+                run_worker_slot(
+                    slot_idx,
+                    opts,
+                    plan,
+                    &pool_ref,
+                    budget_ref.as_ref(),
+                    &log_ref,
+                )
+            }));
         }
         for handle in handles {
             if let Ok(Err(err)) = handle.join() {
                 first_error.get_or_insert(err);
             }
         }
+        first_error
     });
 
     state.save(opts.state_dir)?;
 
-    if let Some(error) = first_error {
-        return Err(error);
+    if let Some(first_err) = first_error {
+        return Err(first_err);
     }
 
     writeln!(
@@ -392,7 +405,7 @@ fn run_worker_slot(
     slot_idx: usize,
     opts: &RunOptions<'_>,
     plan: &Plan,
-    pool: &(Mutex<SharedPool>, Condvar),
+    pool: &Arc<(Mutex<SharedPool>, Condvar)>,
     live_budget: Option<&Arc<LivePoolBudget>>,
     log_lock: &Arc<Mutex<()>>,
 ) -> Result<()> {
@@ -409,7 +422,9 @@ fn run_worker_slot(
         else {
             return Ok(());
         };
-        let leg_res = execute_assigned_leg(opts, plan, &assignment, live_budget, log_lock);
+        let mut spent = NanoUsd::ZERO;
+        let leg_res =
+            execute_assigned_leg(opts, plan, &assignment, live_budget, log_lock, &mut spent);
         match complete_assigned_leg(
             opts,
             plan,
@@ -417,7 +432,7 @@ fn run_worker_slot(
             live_budget.map(Arc::as_ref),
             log_lock,
             &assignment,
-            leg_res,
+            (spent, leg_res),
         ) {
             Ok(()) => {
                 consecutive_failures = 0;
@@ -456,11 +471,11 @@ fn acquire_next_leg(
     slot_idx: usize,
     opts: &RunOptions<'_>,
     plan: &Plan,
-    pool: &(Mutex<SharedPool>, Condvar),
+    pool: &Arc<(Mutex<SharedPool>, Condvar)>,
     live_budget: Option<&LivePoolBudget>,
     log_lock: &Arc<Mutex<()>>,
 ) -> Result<Option<LegAssignment>> {
-    let (lock, cvar) = pool;
+    let (lock, cvar) = &**pool;
     let mut guard = lock
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -656,12 +671,12 @@ fn verify_and_promote_inflight_candidates(
     requester_slot: usize,
     opts: &RunOptions<'_>,
     plan: &Plan,
-    pool: &(Mutex<SharedPool>, Condvar),
+    pool: &Arc<(Mutex<SharedPool>, Condvar)>,
     log_lock: &Arc<Mutex<()>>,
     candidates: Vec<InflightCandidate>,
 ) -> Result<()> {
     let base_dir = opts.state_dir.join("base");
-    let (lock, _) = pool;
+    let (lock, _) = &**pool;
     for cand in candidates {
         let verify_scratch = opts.state_dir.join("scratch").join(format!(
             "live-promote-verify-{:04}-slot{requester_slot}",
@@ -827,14 +842,11 @@ fn dedup_consecutive_scores(scores: &[f64]) -> Vec<f64> {
     out
 }
 
-type AttemptResult<T> = std::result::Result<T, (Error, NanoUsd)>;
-
 struct ExecutedLeg {
     hint_tier: Option<HintTier>,
     target_hint: Option<f64>,
     model_label: String,
     turns: u32,
-    total_leg_spent: NanoUsd,
     stop_reason: String,
     referee_checks: Vec<RefereeCheckRecord>,
     verified_best: Option<(f64, PathBuf, u64)>,
@@ -846,7 +858,8 @@ fn execute_assigned_leg(
     assignment: &LegAssignment,
     live_budget: Option<&Arc<LivePoolBudget>>,
     log_lock: &Arc<Mutex<()>>,
-) -> AttemptResult<ExecutedLeg> {
+    spent: &mut NanoUsd,
+) -> Result<ExecutedLeg> {
     let chosen_model = choose_leg_model(opts.models, assignment.leg_number.saturating_sub(1));
     let scratch_parent = opts.state_dir.join("scratch");
     let seed_hash = hash_keep_files(&assignment.seed_dir, &plan.keep).ok();
@@ -879,6 +892,7 @@ fn execute_assigned_leg(
             }
         };
 
+    *spent = hint_cost;
     let pool_exhausted = live_budget.is_some_and(|lb| {
         lb.set_slot_inflight(assignment.island_idx, hint_cost.nano());
         let cap = lb.cap_nano();
@@ -891,7 +905,6 @@ fn execute_assigned_leg(
             target_hint,
             model_label: chosen_model.unwrap_or("default").to_owned(),
             turns: 0,
-            total_leg_spent: hint_cost,
             stop_reason: "budget_reached".to_owned(),
             referee_checks: Vec::new(),
             verified_best: None,
@@ -914,8 +927,7 @@ fn execute_assigned_leg(
         (hint_tier, target_hint),
         worker_cap,
         pool_logger,
-    )
-    .map_err(|err| (err, hint_cost))?;
+    )?;
 
     log_leg_start(opts, plan, assignment, &staged, log_lock);
 
@@ -924,14 +936,13 @@ fn execute_assigned_leg(
         plan,
         &staged,
         assignment.starting_score,
-        hint_cost,
+        spent,
         live_budget.map(Arc::as_ref),
         log_lock,
     );
     drop(staged.eval_server);
     let cleanup = || drop(remove_tree_force(&staged.leg_root));
-    let (total_leg_spent, stop_reason, referee_checks, turns) =
-        exec_res.inspect_err(|_| cleanup())?;
+    let (stop_reason, referee_checks, turns) = exec_res.inspect_err(|_| cleanup())?;
     let verified_best = harvest_leg_candidates(
         opts.state_dir,
         plan,
@@ -947,7 +958,6 @@ fn execute_assigned_leg(
         target_hint,
         model_label: chosen_model.unwrap_or("default").to_owned(),
         turns,
-        total_leg_spent,
         stop_reason,
         referee_checks,
         verified_best,
@@ -1012,13 +1022,13 @@ impl Drop for NotifyOnDrop<'_> {
 fn complete_assigned_leg(
     opts: &RunOptions<'_>,
     plan: &Plan,
-    pool: &(Mutex<SharedPool>, Condvar),
+    pool: &Arc<(Mutex<SharedPool>, Condvar)>,
     live_budget: Option<&LivePoolBudget>,
     log_lock: &Arc<Mutex<()>>,
     assignment: &LegAssignment,
-    leg_res: AttemptResult<ExecutedLeg>,
+    (spent, leg_res): (NanoUsd, Result<ExecutedLeg>),
 ) -> Result<()> {
-    let (lock, cvar) = pool;
+    let (lock, cvar) = &**pool;
     let notify_guard = NotifyOnDrop(cvar);
     let mut guard = lock
         .lock()
@@ -1032,12 +1042,8 @@ fn complete_assigned_leg(
     guard.inflight_workers = guard.inflight_workers.saturating_sub(1);
 
     let host_cp_dir = leg_checkpoint_root(opts.state_dir, assignment.leg_number);
-    // Retrying returns the leg slot, but the reported costs have already been incurred.
+    // A retry can reclaim the leg slot, but never the cost already reported.
     let slot_idx = assignment.island_idx;
-    let (spent, leg_res) = match leg_res {
-        Ok(done) => (done.total_leg_spent, Ok(done)),
-        Err((err, spent)) => (spent, Err(err)),
-    };
     guard.state.total_spent_usd = guard.state.total_spent_usd.saturating_add(spent);
     if let Some(lb) = live_budget {
         lb.commit_slot(slot_idx, guard.state.total_spent_usd);
@@ -1149,7 +1155,7 @@ fn complete_assigned_leg(
         improved_island,
         improved_incumbent: improved_global,
         turns: executed.turns,
-        spent_usd: executed.total_leg_spent,
+        spent_usd: spent,
         stop_reason: executed.stop_reason,
         referee_checks: executed.referee_checks,
     };
@@ -1295,10 +1301,10 @@ fn execute_single_leg_turn(
     plan: &Plan,
     ctx: &StagedLeg<'_>,
     starting_score: f64,
-    hint_cost: NanoUsd,
+    spent: &mut NanoUsd,
     live_budget: Option<&LivePoolBudget>,
     log_lock: &Arc<Mutex<()>>,
-) -> AttemptResult<(NanoUsd, String, Vec<RefereeCheckRecord>, u32)> {
+) -> Result<(String, Vec<RefereeCheckRecord>, u32)> {
     let log_path = opts
         .state_dir
         .join("logs")
@@ -1333,6 +1339,15 @@ fn execute_single_leg_turn(
     };
 
     let initial_prompt = build_worker_prompt(plan, starting_score, ctx.target);
+    let hint_cost = *spent;
+    let mut update_spend = |worker: NanoUsd, referee| {
+        let total = worker.saturating_add(referee);
+        *spent = hint_cost.saturating_add(total);
+        if let Some(lb) = live_budget {
+            lb.set_slot_inflight(ctx.slot_idx, spent.nano());
+        }
+        total
+    };
     let pool_watch = live_budget.map(|budget| PoolBudgetWatch {
         budget,
         slot_idx: ctx.slot_idx,
@@ -1391,29 +1406,41 @@ fn execute_single_leg_turn(
         if let Ok(turn) = &outcome {
             cumulative_worker_spent = cumulative_worker_spent.saturating_add(turn.telemetry.cost());
         }
-        let mut total_spent = cumulative_worker_spent.saturating_add(ref_state.referee_spent);
-        let failed = |error| (error, hint_cost.saturating_add(total_spent));
-        let outcome = outcome.map_err(failed)?;
-        let no_progress = outcome.telemetry.tool_calls() == 0
-            && (is_resumed_turn || outcome.telemetry.model_calls() == 0);
+        let mut total_spent = update_spend(cumulative_worker_spent, ref_state.referee_spent);
+        let outcome = outcome?;
         if !is_resumed_turn
             && outcome.stop_reason == StopReason::Completed
             && outcome.exit_code.is_some_and(|code| code != 0)
-            && no_progress
+            && outcome.telemetry.model_calls() == 0
+            && outcome.telemetry.tool_calls() == 0
         {
-            return Err(failed(Error::AgentFailed {
+            return Err(Error::AgentFailed {
                 phase: "worker",
                 detail: format!(
                     "nanocode exec exited with {:?}: {}",
                     outcome.exit_code, outcome.stderr_tail
                 ),
-            }));
+            });
         }
 
         turns_executed = turns_executed.saturating_add(1);
-        if let Some(lb) = live_budget {
-            lb.set_slot_inflight(ctx.slot_idx, hint_cost.saturating_add(total_spent).nano());
+        if session_id.is_none()
+            && let Some(sid) = outcome.telemetry.session_id().filter(|s| !s.is_empty())
+        {
+            session_id = Some(sid.to_owned());
         }
+        if ref_state.last_observed_model.is_none()
+            && let Some(obs) = outcome.telemetry.observed_model()
+        {
+            ref_state.last_observed_model = Some(obs.to_owned());
+        }
+        let base_offset = ref_state.turn_time_offset_secs;
+        for step in outcome.telemetry.steps() {
+            let mut shifted = step.clone();
+            shifted.at_secs += base_offset;
+            ref_state.prior_steps.push(shifted);
+        }
+        cumulative_telemetry_elapsed = base_offset + outcome.telemetry.elapsed_secs();
 
         if outcome.stop_reason == StopReason::PlateauReset {
             break "plateau_reset";
@@ -1439,40 +1466,27 @@ fn execute_single_leg_turn(
             break "turn_error_reset";
         }
 
-        if session_id.is_none()
-            && let Some(sid) = outcome.telemetry.session_id().filter(|s| !s.is_empty())
-        {
-            session_id = Some(sid.to_owned());
+        if !opts.referee_enabled || session_id.is_none() {
+            break "completed";
         }
-        if !opts.referee_enabled
-            || session_id.is_none()
-            || no_progress
-            || ctx.leg_cap.saturating_sub(total_spent).nano() <= min_continue_nano
+        if !is_resumed_turn
+            && outcome.telemetry.model_calls() == 0
+            && outcome.telemetry.tool_calls() == 0
         {
             break "completed";
         }
-
-        if ref_state.last_observed_model.is_none()
-            && let Some(obs) = outcome.telemetry.observed_model()
-        {
-            ref_state.last_observed_model = Some(obs.to_owned());
+        if is_resumed_turn && outcome.telemetry.tool_calls() == 0 {
+            break "completed";
         }
-        let base_offset = ref_state.turn_time_offset_secs;
-        for step in outcome.telemetry.steps() {
-            let mut shifted = step.clone();
-            shifted.at_secs += base_offset;
-            ref_state.prior_steps.push(shifted);
+        if ctx.leg_cap.saturating_sub(total_spent).nano() <= min_continue_nano {
+            break "completed";
         }
-        cumulative_telemetry_elapsed = base_offset + outcome.telemetry.elapsed_secs();
 
         let should_reset = ref_state.evaluate_turn_boundary_reset(
             outcome.telemetry.live_context_tokens(),
             cumulative_telemetry_elapsed,
         );
-        total_spent = cumulative_worker_spent.saturating_add(ref_state.referee_spent);
-        if let Some(lb) = live_budget {
-            lb.set_slot_inflight(ctx.slot_idx, hint_cost.saturating_add(total_spent).nano());
-        }
+        total_spent = update_spend(cumulative_worker_spent, ref_state.referee_spent);
         if should_reset {
             break "plateau_reset";
         }
@@ -1491,9 +1505,7 @@ fn execute_single_leg_turn(
         );
     };
 
-    let total_spent = cumulative_worker_spent.saturating_add(ref_state.referee_spent);
     Ok((
-        hint_cost.saturating_add(total_spent),
         stop_reason.to_owned(),
         ref_state.checks,
         turns_executed.max(1),

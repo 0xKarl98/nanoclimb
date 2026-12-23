@@ -300,21 +300,18 @@ fn failed_attempt_charges_reported_costs_without_completing_a_leg() {
         &mock,
         r#"#!/bin/sh
 cat >/dev/null
-if [ -z "${NC_WORKER_SLOT:-}" ]; then
+if [ -z "$NC_WORKER_SLOT" ]; then
     echo '{"type":"run.completed","payload":{"cost_usd":0.25}}'
-    exit 0
-fi
-[ "$SCENARIO" = hint-only ] && exit 75
-if [ -f "$RETRY_MARKER" ]; then
+elif [ "$SCENARIO" = hint-only ]; then
+    exit 75
+elif [ -f "$RETRY_MARKER" ]; then
     echo '{"type":"run.completed","payload":{"cost_usd":0.20}}'
-    exit 0
-fi
-echo '{"type":"run.failed","payload":{"cost_usd":0.10}}'
-if [ "$SCENARIO" = retry ]; then
+else
+    echo '{"type":"run.failed","payload":{"cost_usd":0.10}}'
+    [ "$SCENARIO" = retry ] || exit 75
     : > "$RETRY_MARKER"
     exit 1
 fi
-exit 75
 "#,
     )
     .unwrap();
@@ -331,25 +328,14 @@ exit 75
         let output = Command::new(env!("CARGO_BIN_EXE_nanoclimb"))
             .env("SCENARIO", scenario)
             .env("RETRY_MARKER", case.join("failed"))
-            .arg("--cd")
-            .arg(&repo)
+            .current_dir(&repo)
             .arg("--nc")
             .arg(&mock)
-            .args([
-                "--keep",
-                "solver.py",
-                "--eval",
-                "PYTHONPATH=. python3 tests/verify.py",
-                "--min",
-                "--swarm-mode",
-                mode,
-                "--legs",
-                "1",
-                "--hint-first-leg",
-                "--no-referee",
-                "--yes",
-                "Minimize cycles",
-            ])
+            .args(["--keep", "solver.py", "--min"])
+            .args(["--eval", "PYTHONPATH=. python3 tests/verify.py"])
+            .args(["--swarm-mode", mode, "--legs", "1"])
+            .args(["--hint-first-leg", "--no-referee", "--yes"])
+            .arg("Minimize cycles")
             .output()
             .unwrap();
         let retry = scenario == "retry";
@@ -360,11 +346,13 @@ exit 75
         let legs = status["completed_legs"].as_array().unwrap();
         assert_eq!(legs.len(), usize::from(retry));
         assert_eq!(status["islands"][0]["legs_completed"], legs.len());
+        let history = repo.join(".nanoclimb/history.jsonl");
         if retry {
-            // Only the successful attempt belongs in the single history record.
             assert_eq!(legs[0]["spent_usd"], "0.45");
-            let history = fs::read(repo.join(".nanoclimb/history.jsonl")).unwrap();
-            assert_eq!(serde_json::from_slice::<Value>(&history).unwrap(), legs[0]);
+            let record: Value = serde_json::from_slice(&fs::read(history).unwrap()).unwrap();
+            assert_eq!(record, legs[0]);
+        } else {
+            assert!(!history.exists());
         }
     }
     drop(remove_tree_force(&root));
