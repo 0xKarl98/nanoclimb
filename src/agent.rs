@@ -48,7 +48,6 @@ pub(crate) struct LiveRefereeState<'a> {
     /// Host-only directory strictly outside `leg_root` so referee state and verdicts never exist
     /// inside the worker's sandbox bind mount.
     pub(crate) host_leg_dir: &'a Path,
-    pub(crate) eval_events_dir: &'a Path,
     pub(crate) plan: &'a Plan,
     pub(crate) starting_score: f64,
     pub(crate) model: Option<&'a str>,
@@ -551,7 +550,7 @@ impl LiveRefereeState<'_> {
         let (record, should_reset) = evaluate_two_gate_referee(&RefereeEvalParams {
             nc_bin: self.nc_bin,
             host_scratch_parent: &referee_scratch,
-            eval_events_dir: self.eval_events_dir,
+            eval_events_dir: self.host_leg_dir,
             plan: self.plan,
             starting_score: self.starting_score,
             model: effective_model,

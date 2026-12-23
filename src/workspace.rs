@@ -488,6 +488,69 @@ pub(crate) fn overlay_keep_files(
     Ok(())
 }
 
+const INLINE_SEED_BYTES: usize = 64 * 1024;
+type SeedFile = (fs::Permissions, Vec<u8>);
+
+/// Keep small submissions in the host process. Larger seeds use the leg's private directory.
+pub(crate) enum SeedSnapshot {
+    Inline(Vec<SeedFile>),
+    Directory(PathBuf),
+}
+
+impl SeedSnapshot {
+    pub(crate) fn capture(work: &Path, disk: PathBuf, keep: &[String]) -> Result<Self> {
+        if let Some(files) = read_small_submission(work, keep) {
+            return Ok(Self::Inline(files));
+        }
+        overlay_keep_files(work, &disk, keep)?;
+        Ok(Self::Directory(disk))
+    }
+
+    /// Compare against the same ordered `keep` list used at capture.
+    pub(crate) fn matches(&self, work: &Path, keep: &[String]) -> bool {
+        match self {
+            Self::Inline(files) => {
+                files.len() == keep.len()
+                    && files.iter().zip(keep).all(|(saved, raw)| {
+                        read_seed_file(work, raw, saved.1.len()).as_ref() == Some(saved)
+                    })
+            }
+            Self::Directory(dir) => same_keep_files(work, dir, keep),
+        }
+    }
+}
+
+fn read_small_submission(root: &Path, keep: &[String]) -> Option<Vec<SeedFile>> {
+    // Charge the file table too, so a long list of empty files still has a bound.
+    let table_size = keep.len().checked_mul(size_of::<SeedFile>())?;
+    let mut remaining = INLINE_SEED_BYTES.checked_sub(table_size)?;
+    let mut files = Vec::with_capacity(keep.len());
+    for raw in keep {
+        let file = read_seed_file(root, raw, remaining)?;
+        remaining -= file.1.len();
+        files.push(file);
+    }
+    Some(files)
+}
+
+fn read_seed_file(root: &Path, raw: &str, limit: usize) -> Option<SeedFile> {
+    use std::io::Read as _;
+
+    let path = root.join(validate_keep_path(raw).ok()?);
+    let meta = fs::metadata(&path).ok()?;
+    let len = usize::try_from(meta.len()).ok()?;
+    if !meta.is_file() || len > limit {
+        return None;
+    }
+    let mut bytes = vec![0; len];
+    let mut file = fs::File::open(path).ok()?;
+    file.read_exact(&mut bytes).ok()?;
+    if file.read(&mut [0]).ok()? != 0 {
+        return None;
+    }
+    Some((meta.permissions(), bytes))
+}
+
 /// Only skip verification for identical submissions. Unreadable inputs cannot prove equality.
 pub(crate) fn same_keep_files(a: &Path, b: &Path, keep: &[String]) -> bool {
     keep.iter().all(|raw| {
@@ -629,4 +692,50 @@ pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<
     bytes.push(b'\n');
     fs::write(&tmp, bytes).map_err(|err| Error::io("write temporary json", &tmp, err))?;
     fs::rename(&tmp, path).map_err(|err| Error::io("rename json atomically", path, err))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seed_snapshot_checks_all_files_in_memory_and_on_disk() {
+        let root = std::env::temp_dir().join(format!("nanoclimb-seed-{}", std::process::id()));
+        let work = root.join("work");
+        let disk = root.join("seed");
+        let keep = ["first".to_owned(), " ./sub/last ".to_owned()];
+        let last = work.join("sub/last");
+
+        // Neither large file exceeds the cap by itself. Together they must spill.
+        for (len, spill) in [(0, false), (INLINE_SEED_BYTES / 2 + 1, true)] {
+            fs::create_dir(&root).unwrap();
+            fs::create_dir_all(work.join("sub")).unwrap();
+            fs::write(work.join("first"), vec![0; len]).unwrap();
+            let mut bytes = vec![0; len + 1];
+            fs::write(&last, &bytes).unwrap();
+            let seed = SeedSnapshot::capture(&work, disk.clone(), &keep).unwrap();
+            assert_eq!(disk.exists(), spill);
+            assert!(seed.matches(&work, &keep));
+
+            bytes[len] = 1;
+            fs::write(&last, &bytes).unwrap();
+            assert!(!seed.matches(&work, &keep));
+            bytes[len] = 0;
+            fs::write(&last, &bytes).unwrap();
+            assert!(seed.matches(&work, &keep));
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let mode = fs::metadata(&last).unwrap().permissions().mode();
+                fs::set_permissions(&last, fs::Permissions::from_mode(mode ^ 0o100)).unwrap();
+                assert!(!seed.matches(&work, &keep));
+            }
+            fs::remove_file(&last).unwrap();
+            assert!(!seed.matches(&work, &keep));
+            fs::create_dir(&last).unwrap();
+            assert!(!seed.matches(&work, &keep));
+            remove_tree_force(&root).unwrap();
+        }
+    }
 }

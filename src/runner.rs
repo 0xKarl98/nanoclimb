@@ -28,8 +28,8 @@ use crate::{
     },
     setup::load_plan,
     workspace::{
-        IsolatedAgentHome, copy_clean_tree, hash_keep_files, overlay_keep_files, remove_tree_force,
-        same_keep_files, stage_isolated_agent_home, write_json_atomic,
+        IsolatedAgentHome, SeedSnapshot, copy_clean_tree, hash_keep_files, overlay_keep_files,
+        remove_tree_force, same_keep_files, stage_isolated_agent_home, write_json_atomic,
     },
 };
 
@@ -178,7 +178,7 @@ struct StagedLeg<'a> {
     leg_cap: NanoUsd,
     leg_root: PathBuf,
     host_leg_dir: PathBuf,
-    eval_checkpoint_dir: PathBuf,
+    seed: SeedSnapshot,
     work_dir: PathBuf,
     bin_dir: PathBuf,
     isolated_home: IsolatedAgentHome,
@@ -954,13 +954,7 @@ fn execute_assigned_leg(
         log_lock,
     );
     drop(staged.eval_server.take());
-    let verified_best = harvest_leg_candidates(
-        opts.state_dir,
-        plan,
-        &staged.eval_checkpoint_dir,
-        &staged.leg_root,
-        assignment.leg_number,
-    );
+    let verified_best = harvest_leg_candidates(opts.state_dir, plan, &staged);
     drop(remove_tree_force(&staged.leg_root));
 
     let (worker_and_ref_spent, stop_reason, referee_checks, turns) = match exec_res {
@@ -1275,9 +1269,7 @@ fn stage_clean_leg<'a>(
     let leg_root = state_dir
         .join("scratch")
         .join(format!("leg-{:04}", assignment.leg_number));
-    let host_leg_dir = state_dir
-        .join("scratch")
-        .join(format!("host-leg-{:04}", assignment.leg_number));
+    let host_leg_dir = leg_checkpoint_root(state_dir, assignment.leg_number);
     remove_tree_force(&leg_root)?;
     remove_tree_force(&host_leg_dir)?;
     fs::create_dir_all(&host_leg_dir)
@@ -1288,7 +1280,7 @@ fn stage_clean_leg<'a>(
     copy_clean_tree(&base_dir, &work_dir, None)?;
     overlay_keep_files(&assignment.seed_dir, &work_dir, &plan.keep)?;
     // A sibling may replace best/ during this leg. Preserve exactly what the worker received.
-    overlay_keep_files(&work_dir, &host_leg_dir.join("seed"), &plan.keep)?;
+    let seed = SeedSnapshot::capture(&work_dir, host_leg_dir.join("seed"), &plan.keep)?;
     let isolated_home = stage_isolated_agent_home(&home_root)?;
 
     let spec = WorkerEvalSpec {
@@ -1309,7 +1301,6 @@ fn stage_clean_leg<'a>(
         Some(pool_logger),
     )?;
     let eval_server = Some(server);
-    let eval_checkpoint_dir = host_leg_dir.clone();
 
     Ok(StagedLeg {
         leg_number: assignment.leg_number,
@@ -1323,7 +1314,7 @@ fn stage_clean_leg<'a>(
         leg_cap,
         leg_root,
         host_leg_dir,
-        eval_checkpoint_dir,
+        seed,
         work_dir,
         bin_dir,
         isolated_home,
@@ -1352,7 +1343,6 @@ fn execute_single_leg_turn(
         log_lock: Some(log_lock.as_ref()),
         nc_bin: opts.nc_bin,
         host_leg_dir: &ctx.host_leg_dir,
-        eval_events_dir: &ctx.eval_checkpoint_dir,
         plan,
         starting_score,
         model: ctx.model,
@@ -1584,30 +1574,22 @@ fn read_leg_checkpoint_score(checkpoint_root: &Path) -> Option<f64> {
 fn harvest_leg_candidates(
     state_dir: &Path,
     plan: &Plan,
-    eval_checkpoint_dir: &Path,
-    leg_root: &Path,
-    leg_number: u32,
+    staged: &StagedLeg<'_>,
 ) -> Option<(f64, PathBuf, u64)> {
+    let leg_number = staged.leg_number;
     let base_dir = state_dir.join("base");
     let verify_scratch = state_dir
         .join("scratch")
         .join(format!("host-verify-{leg_number:04}"));
-    let mut sources = Vec::new();
-    let checkpoint_dir = eval_checkpoint_dir.join("best_candidate");
-    if checkpoint_dir.is_dir() {
-        sources.push(checkpoint_dir);
-    }
-    let work_dir = leg_root.join("work");
-    if work_dir.is_dir()
-        && !same_keep_files(&work_dir, &eval_checkpoint_dir.join("seed"), &plan.keep)
-        && !sources
-            .first()
-            .is_some_and(|dir| same_keep_files(&work_dir, dir, &plan.keep))
-    {
-        sources.push(work_dir);
-    }
+    let checkpoint = staged.host_leg_dir.join("best_candidate");
+    let checkpoint = checkpoint.is_dir().then_some(checkpoint.as_path());
+    let work = staged.work_dir.as_path();
+    let verify_work = work.is_dir()
+        && !staged.seed.matches(work, &plan.keep)
+        && !checkpoint.is_some_and(|dir| same_keep_files(work, dir, &plan.keep));
+    let sources = checkpoint.into_iter().chain(verify_work.then_some(work));
     let mut best: Option<(f64, PathBuf, u64)> = None;
-    for (idx, candidate_dir) in sources.iter().enumerate() {
+    for (idx, candidate_dir) in sources.enumerate() {
         let Ok(eval) = evaluate_clean(
             &base_dir,
             candidate_dir,
